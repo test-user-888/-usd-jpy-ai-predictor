@@ -1,3 +1,4 @@
+
 import warnings
 warnings.filterwarnings("ignore")
 
@@ -6,8 +7,18 @@ import pandas as pd
 import streamlit as st
 import yfinance as yf
 
-from sklearn.ensemble import RandomForestClassifier
-from sklearn.metrics import accuracy_score, balanced_accuracy_score
+from sklearn.ensemble import (
+    RandomForestClassifier,
+    RandomForestRegressor
+)
+from sklearn.metrics import (
+    accuracy_score,
+    balanced_accuracy_score
+)
+
+# =====================================
+# 画面設定
+# =====================================
 
 st.set_page_config(
     page_title="USD/JPY 1時間AI予測",
@@ -16,236 +27,460 @@ st.set_page_config(
 )
 
 st.title("📈 USD/JPY AI予測")
-st.caption("1時間後の方向を機械学習で推定する試作アプリ")
+st.caption("機械学習による1時間先の為替予測")
+
 st.warning(
-    "これは学習・検証用の試作です。表示される確率は将来の的中確率を保証しません。"
-    "売買判断や利益を保証するものではありません。"
+    "このアプリは学習・検証用の試作です。"
+    "予測結果や検証正解率は将来の利益を保証しません。"
 )
+
+# =====================================
+# データ取得
+# =====================================
 
 @st.cache_data(ttl=900)
 def load_data():
-    # Yahoo FinanceのUSD/JPYデータ。1時間足は取得可能期間に制限があります。
-    df = yf.download(
+
+    data = yf.download(
         "USDJPY=X",
         period="60d",
         interval="1h",
-        auto_adjust=False,
+        auto_adjust=True,
         progress=False,
         threads=False
     )
-    if df is None or df.empty:
-        raise ValueError("為替データを取得できませんでした。時間をおいて再読み込みしてください。")
 
-    # yfinanceのバージョンによって列がMultiIndexになる場合に対応
-    if isinstance(df.columns, pd.MultiIndex):
-        df.columns = df.columns.get_level_values(0)
+    if data is None or data.empty:
+        raise ValueError("為替データを取得できませんでした。")
 
-    needed = ["Open", "High", "Low", "Close"]
-    missing = [c for c in needed if c not in df.columns]
-    if missing:
-        raise ValueError("取得データに必要な価格列がありません: " + ", ".join(missing))
+    if isinstance(data.columns, pd.MultiIndex):
+        data.columns = data.columns.get_level_values(0)
 
-    df = df[needed + (["Volume"] if "Volume" in df.columns else [])].copy()
-    for col in needed:
-        df[col] = pd.to_numeric(df[col], errors="coerce")
-    if "Volume" not in df:
-        df["Volume"] = 0.0
-    df["Volume"] = pd.to_numeric(df["Volume"], errors="coerce").fillna(0)
-    df = df.dropna(subset=needed).sort_index()
-    df = df[~df.index.duplicated(keep="last")]
+    if "Close" not in data.columns:
+        raise ValueError("終値データが見つかりません。")
 
-    # 最終行は形成中の1時間足の可能性があるため予測・学習から除外
-    if len(df) > 2:
-        df = df.iloc[:-1].copy()
+    data = data[["Close"]].copy()
+    data["Close"] = pd.to_numeric(
+        data["Close"], errors="coerce"
+    )
 
-    if len(df) < 200:
-        raise ValueError(f"データ件数が不足しています（現在 {len(df)} 本）。")
-    return df
+    data = data.dropna()
+    data = data[~data.index.duplicated(keep="last")]
+
+    return data
 
 
-def make_features(raw):
-    x = raw.copy()
-    close = x["Close"]
-    high = x["High"]
-    low = x["Low"]
-    open_ = x["Open"]
+# =====================================
+# AI分析用データ作成
+# =====================================
 
+def make_features(data):
+
+    close = data["Close"]
+    x = pd.DataFrame(index=data.index)
+
+    # 価格変化率
     x["return_1"] = close.pct_change(1)
     x["return_2"] = close.pct_change(2)
     x["return_3"] = close.pct_change(3)
     x["return_6"] = close.pct_change(6)
     x["return_12"] = close.pct_change(12)
 
-    x["sma_5_ratio"] = close / close.rolling(5).mean() - 1
-    x["sma_12_ratio"] = close / close.rolling(12).mean() - 1
-    x["sma_24_ratio"] = close / close.rolling(24).mean() - 1
+    # 移動平均
+    x["sma_5"] = close / close.rolling(5).mean() - 1
+    x["sma_10"] = close / close.rolling(10).mean() - 1
+    x["sma_20"] = close / close.rolling(20).mean() - 1
 
+    # RSI
     delta = close.diff()
-    gain = delta.clip(lower=0).rolling(14).mean()
-    loss = (-delta.clip(upper=0)).rolling(14).mean()
-    rs = gain / loss.replace(0, np.nan)
-    x["rsi_14"] = 100 - (100 / (1 + rs))
+    gain = delta.clip(lower=0)
+    loss = -delta.clip(upper=0)
 
+    avg_gain = gain.ewm(
+        alpha=1/14, min_periods=14
+    ).mean()
+
+    avg_loss = loss.ewm(
+        alpha=1/14, min_periods=14
+    ).mean()
+
+    rs = avg_gain / avg_loss.replace(0, np.nan)
+    x["rsi"] = 100 - (100 / (1 + rs))
+
+    # MACD
     ema12 = close.ewm(span=12, adjust=False).mean()
     ema26 = close.ewm(span=26, adjust=False).mean()
+
     macd = ema12 - ema26
     signal = macd.ewm(span=9, adjust=False).mean()
-    x["macd_ratio"] = macd / close
-    x["macd_signal_ratio"] = signal / close
-    x["macd_hist_ratio"] = (macd - signal) / close
 
-    x["volatility_6"] = x["return_1"].rolling(6).std()
-    x["volatility_24"] = x["return_1"].rolling(24).std()
-    x["candle_body"] = (close - open_) / open_
-    x["candle_range"] = (high - low) / close
-    x["close_position"] = (close - low) / (high - low).replace(0, np.nan)
+    x["macd"] = macd / close
+    x["macd_signal"] = signal / close
 
-    # 時刻情報（データのタイムゾーンは取得元のまま利用）
-    idx = x.index
-    x["hour"] = idx.hour
-    x["dayofweek"] = idx.dayofweek
+    # 価格変動率
+    x["volatility"] = close.pct_change().rolling(12).std()
+
+    # 時刻情報
+    x["hour"] = data.index.hour
+    x["dayofweek"] = data.index.dayofweek
 
     return x.replace([np.inf, -np.inf], np.nan)
 
 
-FEATURES = [
-    "return_1", "return_2", "return_3", "return_6", "return_12",
-    "sma_5_ratio", "sma_12_ratio", "sma_24_ratio",
-    "rsi_14", "macd_ratio", "macd_signal_ratio", "macd_hist_ratio",
-    "volatility_6", "volatility_24", "candle_body", "candle_range",
-    "close_position", "hour", "dayofweek"
-]
+# =====================================
+# AIモデルの作成と検証
+# =====================================
 
+def run_prediction(data):
 
-def prepare_training_data(raw):
-    feat = make_features(raw)
-    # 1本先（約1時間後）の終値が現在より高ければ1、そうでなければ0
-    feat["target"] = (raw["Close"].shift(-1) > raw["Close"]).astype(int)
-    # 最後の行は次の足の正解がまだ存在しない
-    feat.loc[feat.index[-1], "target"] = np.nan
-    data = feat[FEATURES + ["target"]].dropna().copy()
-    data["target"] = data["target"].astype(int)
-    return feat, data
+    features = make_features(data)
 
+    # 次の1時間足の価格変化
+    target_direction = (
+        data["Close"].shift(-1) > data["Close"]
+    ).astype(int)
 
-def train_and_predict(raw):
-    feat, data = prepare_training_data(raw)
-    if len(data) < 150:
-        raise ValueError(f"学習に使えるデータが不足しています（{len(data)}行）。")
+    target_return = np.log(
+        data["Close"].shift(-1) / data["Close"]
+    )
 
-    split = int(len(data) * 0.8)
-    train = data.iloc[:split]
-    test = data.iloc[split:]
+    dataset = features.copy()
+    dataset["direction"] = target_direction
+    dataset["future_return"] = target_return
 
-    if train["target"].nunique() < 2 or test["target"].nunique() < 2:
-        raise ValueError("上昇・下降の両方のデータが不足しています。")
+    dataset = dataset.dropna()
 
-    model = RandomForestClassifier(
+    if len(dataset) < 200:
+        raise ValueError(
+            "AI学習に必要なデータが不足しています。"
+        )
+
+    feature_columns = list(features.columns)
+
+    X = dataset[feature_columns]
+    y_direction = dataset["direction"]
+    y_return = dataset["future_return"]
+
+    # 時系列順に80%学習、20%検証
+    split = int(len(dataset) * 0.8)
+
+    X_train = X.iloc[:split]
+    X_test = X.iloc[split:]
+
+    y_train = y_direction.iloc[:split]
+    y_test = y_direction.iloc[split:]
+
+    return_train = y_return.iloc[:split]
+    return_test = y_return.iloc[split:]
+
+    if y_train.nunique() < 2:
+        raise ValueError("学習データの上昇・下落区分が不足しています。")
+
+    # 分類モデル
+    classifier = RandomForestClassifier(
         n_estimators=300,
-        max_depth=5,
-        min_samples_leaf=8,
+        max_depth=8,
+        min_samples_leaf=5,
         class_weight="balanced",
         random_state=42,
         n_jobs=-1
     )
-    model.fit(train[FEATURES], train["target"])
 
-    test_pred = model.predict(test[FEATURES])
-    accuracy = accuracy_score(test["target"], test_pred)
-    balanced = balanced_accuracy_score(test["target"], test_pred)
+    # 回帰モデル
+    regressor = RandomForestRegressor(
+        n_estimators=300,
+        max_depth=8,
+        min_samples_leaf=5,
+        random_state=42,
+        n_jobs=-1
+    )
 
-    latest = feat[FEATURES].dropna().iloc[[-1]]
-    probabilities = model.predict_proba(latest)[0]
-    class_to_prob = dict(zip(model.classes_, probabilities))
-    down_prob = float(class_to_prob.get(0, 0.0))
-    up_prob = float(class_to_prob.get(1, 0.0))
+    classifier.fit(X_train, y_train)
+    regressor.fit(X_train, return_train)
+
+    # 過去データで検証
+    test_prediction = classifier.predict(X_test)
+
+    accuracy = accuracy_score(
+        y_test, test_prediction
+    )
+
+    balanced_accuracy = balanced_accuracy_score(
+        y_test, test_prediction
+    )
+
+    # 最新時点の特徴量
+    latest_x = features.iloc[[-1]][feature_columns]
+
+    if latest_x.isna().any().any():
+        raise ValueError("最新データの分析に失敗しました。")
+
+    # 最新データで再学習
+    final_classifier = RandomForestClassifier(
+        n_estimators=300,
+        max_depth=8,
+        min_samples_leaf=5,
+        class_weight="balanced",
+        random_state=42,
+        n_jobs=-1
+    )
+
+    final_regressor = RandomForestRegressor(
+        n_estimators=300,
+        max_depth=8,
+        min_samples_leaf=5,
+        random_state=42,
+        n_jobs=-1
+    )
+
+    final_classifier.fit(X, y_direction)
+    final_regressor.fit(X, y_return)
+
+    # 上昇・下落確率
+    probabilities = final_classifier.predict_proba(
+        latest_x
+    )[0]
+
+    classes = list(final_classifier.classes_)
+
+    up_probability = (
+        probabilities[classes.index(1)]
+        if 1 in classes else 0.0
+    )
+
+    down_probability = (
+        probabilities[classes.index(0)]
+        if 0 in classes else 0.0
+    )
+
+    # 予測変化率
+    predicted_log_return = float(
+        final_regressor.predict(latest_x)[0]
+    )
+
+    change_rate = (
+        np.exp(predicted_log_return) - 1
+    ) * 100
+
+    current_price = float(data["Close"].iloc[-1])
+
+    predicted_price = (
+        current_price * np.exp(predicted_log_return)
+    )
+
+    # 方向判定
+    if up_probability >= 0.52:
+        direction = "上昇予測"
+    elif down_probability >= 0.52:
+        direction = "下落予測"
+    else:
+        direction = "判断保留"
 
     return {
-        "model": model,
-        "up": up_prob,
-        "down": down_prob,
-        "accuracy": accuracy,
-        "balanced": balanced,
-        "train_rows": len(train),
-        "test_rows": len(test),
-        "latest_time": latest.index[-1],
-        "latest_close": float(raw.loc[latest.index[-1], "Close"]),
-        "data": raw,
+        "current_price": current_price,
+        "predicted_price": predicted_price,
+        "change_rate": change_rate,
+        "direction": direction,
+        "up_probability": up_probability * 100,
+        "down_probability": down_probability * 100,
+        "accuracy": accuracy * 100,
+        "balanced_accuracy": balanced_accuracy * 100,
+        "data_count": len(data),
+        "train_count": split,
+        "test_count": len(dataset) - split,
+        "timestamp": data.index[-1]
     }
 
 
-with st.sidebar:
-    st.header("設定")
-    st.write("通貨ペア：USD/JPY")
-    st.write("予測対象：次の1時間足")
-    st.write("データ更新：15分ごと（キャッシュ）")
-    if st.button("データを再取得"):
-        st.cache_data.clear()
-        st.rerun()
+# =====================================
+# 最新データ表示
+# =====================================
+
+st.subheader("最新データ")
 
 try:
-    with st.spinner("為替データを取得し、AIモデルを学習しています..."):
-        raw = load_data()
-        result = train_and_predict(raw)
+    market_data = load_data()
 
-    st.subheader("最新データ")
+    latest_price = float(
+        market_data["Close"].iloc[-1]
+    )
+
     col1, col2 = st.columns(2)
-    col1.metric("直近の終値", f"{result['latest_close']:.3f}")
-    col2.metric("取得した1時間足", f"{len(raw):,}本")
-    st.caption(f"基準となる足の時刻：{result['latest_time']}（取得元の時刻）")
 
-    st.subheader("AIの1時間後予測")
-    up = result["up"]
-    down = result["down"]
-    confidence = max(up, down)
+    with col1:
+        st.metric(
+            "現在のUSD/JPY価格",
+            f"{latest_price:.3f}円"
+        )
 
-    if confidence < 0.58:
-        direction = "判断保留"
-        color = "off"
-        explanation = "モデルの出力が拮抗しています。方向を決め打ちしない設定です。"
-    elif up > down:
-        direction = "上昇 ↑"
-        color = "normal"
-        explanation = "モデルは次の1時間足が上昇する側をやや優勢と判定しました。"
-    else:
-        direction = "下降 ↓"
-        color = "normal"
-        explanation = "モデルは次の1時間足が下降する側をやや優勢と判定しました。"
-
-    st.metric("予測方向", direction)
-    st.write(explanation)
-
-    c1, c2 = st.columns(2)
-    c1.metric("上昇スコア", f"{up * 100:.1f}%")
-    c2.metric("下降スコア", f"{down * 100:.1f}%")
-    st.progress(float(np.clip(up, 0, 1)), text="上昇スコア（モデル出力）")
-
-    st.info(
-        "上昇・下降スコアはRandom Forestのクラス確率であり、"
-        "校正済みの実際の的中確率ではありません。"
-    )
-
-    st.subheader("過去データでの検証")
-    a, b = st.columns(2)
-    a.metric("時系列テスト正解率", f"{result['accuracy'] * 100:.1f}%")
-    b.metric("バランス正解率", f"{result['balanced'] * 100:.1f}%")
-    st.caption(
-        f"古いデータ約80%で学習し、新しいデータ約20%で検証。"
-        f"学習 {result['train_rows']:,}行／検証 {result['test_rows']:,}行。"
-        "過去の検証成績は将来の成績を保証しません。"
-    )
-
-    st.subheader("直近の為替チャート")
-    chart_data = raw[["Close"]].tail(120).rename(columns={"Close": "USD/JPY"})
-    st.line_chart(chart_data)
+    with col2:
+        st.metric(
+            "取得した1時間足データ",
+            f"{len(market_data):,}本"
+        )
 
     st.caption(
-        "データ提供：Yahoo Finance（yfinance経由）。"
-        "データの遅延・欠損・取得制限が発生する場合があります。"
-        "投資助言ではなく、実際の売買前にデモ環境で十分に検証してください。"
+        f"基準データ時刻：{market_data.index[-1]}"
     )
 
 except Exception as e:
-    st.error("アプリのデータ取得または計算でエラーが発生しました。")
-    st.code(str(e))
-    st.write("少し時間をおいて「データを再取得」を試してください。")
+    st.error(f"データ取得エラー：{e}")
+    st.stop()
+
+
+# =====================================
+# 予測実行ボタン
+# =====================================
+
+st.divider()
+st.subheader("AIの1時間後予測")
+
+if st.button(
+    "🚀 AI予測を実行する",
+    type="primary",
+    use_container_width=True
+):
+
+    try:
+        with st.spinner(
+            "AIが過去データを分析しています..."
+        ):
+            result = run_prediction(market_data)
+
+        st.session_state["prediction_result"] = result
+
+    except Exception as e:
+        st.error(f"予測エラー：{e}")
+
+# =====================================
+# 予測結果表示
+# =====================================
+
+if "prediction_result" in st.session_state:
+
+    result = st.session_state["prediction_result"]
+
+    st.success("AI予測が完了しました")
+
+    st.markdown("### 予測方向")
+    st.subheader(result["direction"])
+
+    col1, col2 = st.columns(2)
+
+    with col1:
+        st.metric(
+            "現在価格",
+            f'{result["current_price"]:.3f}円'
+        )
+
+    with col2:
+        st.metric(
+            "1時間後の予測価格",
+            f'{result["predicted_price"]:.3f}円',
+            f'{result["predicted_price"] - result["current_price"]:+.3f}円'
+        )
+
+    st.metric(
+        "予測変化率",
+        f'{result["change_rate"]:+.4f}%'
+    )
+
+    st.markdown("### AIの上昇・下落スコア")
+
+    col1, col2 = st.columns(2)
+
+    with col1:
+        st.metric(
+            "上昇スコア",
+            f'{result["up_probability"]:.1f}%'
+        )
+
+    with col2:
+        st.metric(
+            "下落スコア",
+            f'{result["down_probability"]:.1f}%'
+        )
+
+    st.progress(
+        min(1.0, max(0.0, result["up_probability"] / 100))
+    )
+
+    st.info(
+        "スコアはRandom Forestのモデル出力です。"
+        "校正済みの実際の的中確率ではありません。"
+    )
+
+    st.caption(
+        f'予測の基準時刻：{result["timestamp"]}'
+    )
+
+else:
+    st.info(
+        "「AI予測を実行する」ボタンを押すと、"
+        "1時間後の予測価格と予測変化率が表示されます。"
+    )
+
+
+# =====================================
+# 過去データでの検証
+# =====================================
+
+st.divider()
+st.subheader("過去データでの検証")
+
+if "prediction_result" in st.session_state:
+
+    result = st.session_state["prediction_result"]
+
+    col1, col2 = st.columns(2)
+
+    with col1:
+        st.metric(
+            "時系列テスト正解率",
+            f'{result["accuracy"]:.1f}%'
+        )
+
+    with col2:
+        st.metric(
+            "バランス正解率",
+            f'{result["balanced_accuracy"]:.1f}%'
+        )
+
+    st.caption(
+        f'学習データ：{result["train_count"]:,}行 / '
+        f'検証データ：{result["test_count"]:,}行'
+    )
+
+    st.caption(
+        "過去データでの検証結果であり、将来の成績を保証しません。"
+    )
+
+else:
+    st.caption(
+        "予測を実行すると過去データでの検証結果も表示されます。"
+    )
+
+
+# =====================================
+# 為替チャート
+# =====================================
+
+st.divider()
+st.subheader("直近の為替チャート")
+
+chart_data = market_data.tail(120).copy()
+
+st.line_chart(
+    chart_data["Close"],
+    use_container_width=True
+)
+
+st.caption(
+    "データ提供：Yahoo Finance（yfinance経由）。"
+    "データの遅延・欠損・取得制限が発生する場合があります。"
+)
+
+st.warning(
+    "本アプリは学習・検証用です。"
+    "実際の売買に利用する前に、十分な検証を行ってください。"
+)
